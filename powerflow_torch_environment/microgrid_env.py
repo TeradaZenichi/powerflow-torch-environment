@@ -123,7 +123,7 @@ class MicrogridEnv:
                            self.pv_available[index] / self.base_kva, ev / self.base_kva, ev_state)
 
     @torch.no_grad()
-    def reset(self, *, start_step=0, episode_steps=None, mask=True):
+    def reset(self, *, start_step=0, episode_steps=None, mask=True, soc=None):
         selected = self._vector(mask, torch.bool)
         if self._observation is None and not selected.all():
             raise ValueError("The first reset must initialize all lanes")
@@ -135,7 +135,7 @@ class MicrogridEnv:
         if self._observation is not None:
             start = torch.where(selected, start, self._observation.index)
             stop = torch.where(selected, stop, self._stop)
-        soc = self.bess.initial_soc.expand(self.num_envs, -1)
+        soc = self.bess.initial_soc.expand(self.num_envs, -1) if soc is None else soc
         zeros = self.zero_evse[..., 0]
         ev_state = (EVState(zeros.long(), zeros, zeros) if self.schedule is None
                     else self.schedule.start_state(start, self.evse, selected))
