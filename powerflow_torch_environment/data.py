@@ -118,12 +118,14 @@ def _load_profiles(demand, network, load_map):
             continue
         match = _DEMAND.fullmatch(col)
         original = match[1] if match else col[1:]
-        bus = load_map.get(original, original).lower()
+        target = load_map.get(original, original)
+        shares = target if isinstance(target, dict) else {target: 1.0}  # a column may be split over buses
         phases = (_phase_number(match[2]),) if match else tuple(range(1, len(network.slack_indices) + 1))
         values = demand[[col, "Q" + col[1:]]].to_numpy(dtype=float) / len(phases)
-        for phase in phases:
-            legs.append(Connection(f"{bus}.{phase}"))
-            profiles.append(-values)  # Loads consume rather than inject.
+        for bus, share in shares.items():
+            for phase in phases:
+                legs.append(Connection(f"{bus.lower()}.{phase}"))
+                profiles.append(-values * share)  # Loads consume rather than inject.
     network.connection_indices(legs)
     return tuple(legs), (np.stack(profiles, axis=1) if profiles else np.empty((len(demand), 0, 2)))
 
