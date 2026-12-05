@@ -45,7 +45,7 @@ class Reward:
         groups = {"bess": case.bess, "pv": case.pv, "evse": case.evse}
         by_kind = {kind: {item.id: index for index, item in enumerate(items)} for kind, items in groups.items()}
         allowed = {
-            "feeder_cost": set(), "node_cost": {"buy_price", "sell_price", "price_source"},
+            "feeder_cost": set(), "node_cost": {"buy_price", "sell_price", "price_source", "aggregate"},
             "device_cost": {"buy_price", "sell_price", "price_source", "throughput_price", "service_payment"},
             "energy_cost": {"buy_price", "sell_price"}, "import": set(), "reactive": set(),
             "power_violation": {"import_limit_kw", "export_limit_kw"},
@@ -223,12 +223,16 @@ class Reward:
                 elif term in {"node_cost", "device_cost", "energy_cost"}:
                     active = {"node_cost": node_power[:, buses], "device_cost": selected_power[..., 0],
                               "energy_cost": p[:, None]}[term]
+                    aggregate = term == "node_cost" and parameters.get("aggregate")
+                    if aggregate:
+                        active = active.sum(dim=-1, keepdim=True)
                     source = parameters.get("price_source", "feeder")
                     if source == "feeder":
                         settlement_rates = rates
                     else:
                         key = "device_node" if term == "device_cost" and source == "node" else term
-                        settlement_rates = torch.stack([tariffs.rate(meter, index) for meter in meters[key]], dim=1)
+                        selected_meters = meters[key][:1] if aggregate else meters[key]
+                        settlement_rates = torch.stack([tariffs.rate(meter, index) for meter in selected_meters], dim=1)
                     buy, sell = settlement_rates.unbind(dim=-1)
                     if parameters.get("buy_price") is not None:
                         buy = torch.full_like(buy, parameters["buy_price"])
