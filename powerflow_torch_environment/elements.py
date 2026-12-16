@@ -38,6 +38,9 @@ class BESS:
         self.initial_soc = values("soc_init_frac")
         self.min_soc = values("soc_min_frac")
         self.max_soc = values("soc_max_frac")
+        # Power moved between phases goes through the DC link (AC -> DC -> AC), not the cells.
+        efficiency = torch.as_tensor([config.get("inverter_efficiency", 1.0) for config in configs], device=device, dtype=dtype)
+        self.transfer_loss = 2 * (1 - efficiency)
 
     def operate(self, soc, active_kw, reactive_kvar, dt):
         """Apply simultaneous device/phase constraints without mutating SoC."""
@@ -50,22 +53,31 @@ class BESS:
         charge, discharge = p.clamp_min(0), (-p).clamp_min(0)
         charge = charge * _ratio_limit(self.charge_limit, charge.sum(dim=-1))[..., None]
         discharge = discharge * _ratio_limit(self.discharge_limit, discharge.sum(dim=-1))[..., None]
-        c, d = charge.sum(dim=-1), discharge.sum(dim=-1)
+        c, d = charge.sum(dim=-1), discharge.sum(dim=-1)  # AC power entering and leaving the phases
 
+        # The cells see only the net power; the power moved between phases pays two conversions. The losses are
+        # paid from the energy above the minimum SoC plus the net charge; if short, the transfer and Q shrink
+        # (Q loss is quadratic) while the net power is kept.
+        net, transfer = c - d, torch.minimum(c, d)
         above_min = (soc - self.min_soc) * self.capacity / dt
-        loss = self.q_loss * (q / torch.where(rating > 0, rating, 1)).square().sum(dim=-1)
-        available_loss = (above_min + self.eta_charge * c).clamp_min(0)
-        q = q * _ratio_limit(available_loss, loss).sqrt()[..., None]
-        loss = torch.minimum(loss, available_loss)
-        available_discharge = ((above_min + self.eta_charge * c - loss) * self.eta_discharge).clamp_min(0)
-        discharge = discharge * _ratio_limit(available_discharge, d)[..., None]
-        d = torch.minimum(d, available_discharge)
-        max_charge = (((self.max_soc - soc) * self.capacity / dt + d / self.eta_discharge + loss)
-                      / self.eta_charge).clamp_min(0)
-        charge = charge * _ratio_limit(max_charge, c)[..., None]
-        c = torch.minimum(c, max_charge)
-        change = (self.eta_charge * c - d / self.eta_discharge - loss) * dt / self.capacity
-        return BESSPoint(charge - discharge, q, (soc + change).clamp(self.min_soc, self.max_soc), loss)
+        loss = self._q_loss(q, rating) + self.transfer_loss * transfer
+        ratio = _ratio_limit((above_min + self.eta_charge * net.clamp_min(0)).clamp_min(0), loss)
+        q, transfer = q * ratio.sqrt()[..., None], transfer * ratio
+        loss = self._q_loss(q, rating) + self.transfer_loss * transfer
+        # Energy limits apply to the net part only.
+        net_discharge = torch.minimum((-net).clamp_min(0), ((above_min - loss) * self.eta_discharge).clamp_min(0))
+        net_charge = torch.minimum(net.clamp_min(0),
+                                   (((self.max_soc - soc) * self.capacity / dt + loss) / self.eta_charge).clamp_min(0))
+        charge = charge * (torch.where(c > 0, (transfer + net_charge) / torch.where(c > 0, c, 1), 0))[..., None]
+        discharge = discharge * (torch.where(d > 0, (transfer + net_discharge) / torch.where(d > 0, d, 1), 0))[..., None]
+        c, d = charge.sum(dim=-1), discharge.sum(dim=-1)
+        loss = self._q_loss(q, rating) + self.transfer_loss * torch.minimum(c, d)
+        change = (self.eta_charge * (c - d).clamp_min(0) - (d - c).clamp_min(0) / self.eta_discharge - loss) * dt / self.capacity
+        return BESSPoint(charge - discharge, q, (soc + change).clamp(self.min_soc, self.max_soc), loss)  # clamp: rounding only
+
+    def _q_loss(self, q, rating):
+        """Reactive loss of the inverter (kW), quadratic in Q per phase."""
+        return self.q_loss * (q / torch.where(rating > 0, rating, 1)).square().sum(dim=-1)
 
 
 @dataclass(frozen=True)

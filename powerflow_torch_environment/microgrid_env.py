@@ -241,8 +241,8 @@ class MicrogridEnv:
         terminal = (self.sim.diagnostics.terminals(executed.voltage_pu)
                     if full_info or "branch_overload" in self.reward.enabled else None)
         prices = self.prices[index]
-        charge = battery.active_kw.clamp_min(0).sum(dim=-1)
-        discharge = (-battery.active_kw).clamp_min(0).sum(dim=-1)
+        charge = battery.active_kw.sum(dim=-1).clamp_min(0)  # net cell power: phase transfers use the DC link
+        discharge = (-battery.active_kw.sum(dim=-1)).clamp_min(0)
         eta_c, eta_d = self.bess.eta_charge, self.bess.eta_discharge
         pv_net = self.zero_pv[..., 0] if pv_point is None else pv_point.net_injection_kw
         pv_loss = self.zero_pv[..., 0] if pv_point is None else pv_point.inverter_loss_kw
