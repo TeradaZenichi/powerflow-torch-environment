@@ -168,51 +168,39 @@ def _ev_schedule(path, devices, timestamps, dt_h):
     timeline_ns = timestamps.as_unit("ns").asi8
     ns_per_hour = 3_600_000_000_000
     dt_ns = round(dt_h * ns_per_hour)
-    shape = (len(timestamps), len(devices))
-    elapsed = np.zeros(shape)
-    connected = np.zeros(shape, dtype=bool)
-    occupied = np.zeros(shape, dtype=np.int32)
-    ids, overlap, departs = [], [], []
-    for position, device in enumerate(devices):
-        group = frame[frame["evse"] == device.id].sort_values("arr")
-        if group.empty or (group["arr"].to_numpy()[1:] < group["dep"].to_numpy()[:-1]).any():
-            raise ValueError(f"Missing or overlapping EV sessions for {device.id!r}")
-        for session in group.itertuples(index=False):
-            arrival, departure = session.arr.value, session.dep.value
-            first = max(int(timeline_ns.searchsorted(arrival, side="right")) - 1, 0)
-            stop = int(timeline_ns.searchsorted(departure))
-            starts = timeline_ns[first:stop]
-            if not len(starts):
-                continue
-            since = starts - arrival
-            until = departure - starts
-            hours = (np.minimum(until, dt_ns) - np.maximum(-since, 0)) / ns_per_hour
-            use = hours > 0
-            indices = np.arange(first, stop)[use]
-            slots = occupied[indices, position]
-            while len(ids) <= slots.max(initial=-1):
-                ids.append(np.zeros(shape, dtype=np.int32))
-                overlap.append(np.zeros(shape, dtype=np.float64))
-                departs.append(np.zeros(shape, dtype=bool))
-            for slot in np.unique(slots):
-                select = slots == slot
-                rows = indices[select]
-                ids[slot][rows, position] = session.row
-                overlap[slot][rows, position] = hours[use][select]
-                departs[slot][rows, position] = starts[use][select] + dt_ns >= departure
-            at_start = indices[since[use] >= 0]
-            connected[at_start, position] = True
-            elapsed[at_start, position] = since[use][since[use] >= 0] / ns_per_hour
-            occupied[indices, position] += 1
-    if not ids:
-        ids = [np.zeros(shape, dtype=np.int32)]
-        overlap = [np.zeros(shape)]
-        departs = [np.zeros(shape, dtype=bool)]
-    departure = (pd.DatetimeIndex(frame["dep"]).as_unit("ns").asi8 - timeline_ns[0]) / ns_per_hour
-    return EVSchedule(np.stack(ids, axis=1), np.stack(overlap, axis=1), connected, elapsed,
-                      np.vstack(([0, 1, 1, 1, 0, 1], parameters)),
-                      np.append(0, frame["id"].to_numpy(dtype=np.int64)), np.stack(departs, axis=1),
-                      np.append(0, departure))
+    sessions = frame.assign(position=frame["evse"].map({device.id: k for k, device in enumerate(devices)}))
+    sessions = sessions.sort_values(["position", "arr"])
+    position = sessions["position"].to_numpy()
+    arrival, departure = (pd.DatetimeIndex(sessions[name]).as_unit("ns").asi8 for name in ("arr", "dep"))
+    if set(position) != set(range(len(devices))) or ((position[1:] == position[:-1]) & (arrival[1:] < departure[:-1])).any():
+        raise ValueError("Missing or overlapping EV sessions")
+    # One (session, step) pair per step a session touches: from the step holding the arrival to the departure.
+    first = np.maximum(timeline_ns.searchsorted(arrival, side="right") - 1, 0)
+    counts = np.maximum(timeline_ns.searchsorted(departure) - first, 0)
+    session = np.repeat(np.arange(len(sessions)), counts)
+    step = first[session] + np.arange(counts.sum()) - np.repeat(counts.cumsum() - counts, counts)
+    since, until = timeline_ns[step] - arrival[session], departure[session] - timeline_ns[step]
+    hours = (np.minimum(until, dt_ns) - np.maximum(-since, 0)) / ns_per_hour
+    session, step, since, hours = (values[hours > 0] for values in (session, step, since, hours))
+    column = position[session]
+    # Slot: earlier sessions of the same EVSE in the same step (pairs are in arrival order).
+    key = step * len(devices) + column
+    order = np.argsort(key, kind="stable")
+    group = np.r_[0, np.flatnonzero(np.diff(key[order])) + 1]
+    slot = np.empty_like(order)
+    slot[order] = np.arange(len(key)) - np.repeat(group, np.diff(np.r_[group, len(key)]))
+    shape = (len(timestamps), int(slot.max(initial=0)) + 1, len(devices))
+    ids, overlap, departs = np.zeros(shape, dtype=np.int32), np.zeros(shape), np.zeros(shape, dtype=bool)
+    ids[step, slot, column] = sessions["row"].to_numpy()[session]
+    overlap[step, slot, column] = hours
+    departs[step, slot, column] = timeline_ns[step] + dt_ns >= departure[session]
+    connected, elapsed = np.zeros((len(timestamps), len(devices)), dtype=bool), np.zeros((len(timestamps), len(devices)))
+    present = since >= 0  # connected at the start of the step
+    connected[step[present], column[present]] = True
+    elapsed[step[present], column[present]] = since[present] / ns_per_hour
+    departure_h = (pd.DatetimeIndex(frame["dep"]).as_unit("ns").asi8 - timeline_ns[0]) / ns_per_hour
+    return EVSchedule(ids, overlap, connected, elapsed, np.vstack(([0, 1, 1, 1, 0, 1], parameters)),
+                      np.append(0, frame["id"].to_numpy(dtype=np.int64)), departs, np.append(0, departure_h))
 
 
 def load_case(path):
