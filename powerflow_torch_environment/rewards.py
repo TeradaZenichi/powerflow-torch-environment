@@ -45,12 +45,12 @@ class Reward:
         groups = {"bess": case.bess, "pv": case.pv, "evse": case.evse}
         by_kind = {kind: {item.id: index for index, item in enumerate(items)} for kind, items in groups.items()}
         allowed = {
-            "feeder_cost": set(), "node_cost": {"buy_price", "sell_price", "price_source", "aggregate"},
+            "feeder_cost": set(), "node_cost": {"buy_price", "sell_price", "price_source", "aggregate", "meter", "terminal"},
             "device_cost": {"buy_price", "sell_price", "price_source", "throughput_price", "service_payment"},
             "energy_cost": {"buy_price", "sell_price"}, "import": set(), "reactive": set(),
             "power_violation": {"import_limit_kw", "export_limit_kw"},
             "tracking": {"p_reference_kw", "q_reference_kvar"}, "voltage_deviation": {"reference"},
-            "voltage": {"v_min", "v_max"}, "unbalance": {"maximum_pct"}, "branch_overload": set(),
+            "voltage": {"v_min", "v_max"}, "unbalance": {"maximum_pct"}, "branch_overload": {"terminal"},
             "curtailment": set(), "self_consumption": {"solar_export_kwh"}, "losses": set(),
             "throughput": set(), "soc_reserve": {"minimum", "maximum"}, "soc_target": {"target", "at_step"},
             "ev_unmet": set(), "ev_infeasibility": {"available_charge_kw"}, "action_variation": set(),
@@ -93,13 +93,16 @@ class Reward:
                         or parameters.get("price_source", "feeder") not in price_sources):
                     raise ValueError(f"Invalid or unsupported reward parameters for {term}")
                 for key, item in parameters.items():
-                    if key not in {"price_source", "valid_until", "available_charge_kw"} and item is not None and not math.isfinite(item):
+                    if key not in {"price_source", "valid_until", "available_charge_kw", "meter"} and item is not None and not math.isfinite(item):
                         raise ValueError(f"Nonfinite reward parameter {key}")
                 if (term == "voltage" and not 0 < parameters.get("v_min", 0.95) <= parameters.get("v_max", 1.05)
                         or term == "unbalance" and parameters.get("maximum_pct", 0) < 0
                         or term == "device_cost" and parameters.get("throughput_price", 0) < 0):
                     raise ValueError(f"Invalid reward bounds for {term}")
-                if weight and term in {"node_cost", "voltage_deviation", "voltage", "unbalance"} and not buses:
+                if term == "node_cost" and {"meter", "terminal"} & set(parameters):
+                    parameters |= self._meter(case, diagnostics, parameters, buses, device)
+                if weight and term in {"node_cost", "voltage_deviation", "voltage", "unbalance"} and not (
+                        buses or "meter_row" in parameters):
                     raise ValueError(f"{term} requires a bus scope")
                 if weight and term == "unbalance" and len(vuf_indices) != len(bus_indices):
                     raise ValueError("unbalance requires three phases at each selected bus")
@@ -144,8 +147,8 @@ class Reward:
                 terms.append((term, weight, scale, parameters))
             indices = tuple(torch.as_tensor(items, device=device, dtype=torch.long)
                             for items in (node_indices, bus_indices, vuf_indices))
-            branch_scope = self._branch_scope(case, buses, spec.get("branches", ()),
-                                             weights.get("branch_overload", 0), device)
+            branch_scope = self._branch_scope(case, buses, spec.get("branches", ()), weights.get("branch_overload", 0),
+                                             device, spec.get("parameters", {}).get("branch_overload", {}).get("terminal"))
             self.terms[name] = (terms, indices, devices, meters, branch_scope)
             power_terms = {"import", "reactive", "tracking", "power_violation", "service"}
             if any(weight and (term == "node_cost" or (not any(devices.values()) and term in power_terms))
@@ -154,11 +157,33 @@ class Reward:
         self._bus_import = diagnostics.bus_import_view(sorted(measured_buses)) if measured_buses else None
 
     @staticmethod
-    def _branch_scope(case, buses, branches, weight, device):
+    def _meter(case, diagnostics, parameters, buses, device):
+        """Row, phase conductors and a one-element measurement of the terminal that settles node_cost."""
+        elements = case.network.elements
+        names = [element.name.lower() for element in elements]
+        name, terminal = str(parameters.get("meter", "")).lower(), parameters.get("terminal")
+        if name not in names or not name.startswith(("line.", "transformer.")) or terminal is None or int(terminal) != terminal:
+            raise ValueError("node_cost meter requires a line or transformer and an integer terminal")
+        row = names.index(name)
+        element = elements[row]
+        if not 1 <= terminal <= len(element.buses):
+            raise ValueError("node_cost meter terminal does not exist")
+        columns = [position for position in range((terminal - 1) * element.conductors, terminal * element.conductors)
+                   if element.nodes[position] >= 0
+                   and case.network.nodes[element.nodes[position]].rsplit(".", 1)[1] in {"1", "2", "3"}]
+        if not columns or (parameters.get("price_source", "feeder") != "feeder" and not buses):
+            raise ValueError("node_cost meter needs phase conductors, and a bus scope for a local price")
+        return {"meter_row": row, "meter_columns": torch.as_tensor(columns, device=device),
+                "measure": diagnostics.terminal_view([row])}
+
+    @staticmethod
+    def _branch_scope(case, buses, branches, weight, device, terminal=None):
         named = {branch.name for branch in case.network.elements
                  if branch.name.lower().startswith(("line.", "transformer."))}
         if len(set(branches)) != len(branches) or set(branches) - named:
             raise ValueError("Unknown or repeated reward branch")
+        if terminal is not None and (int(terminal) != terminal or terminal < 1):
+            raise ValueError("branch_overload terminal must be a positive integer")
         if not weight:
             return None
         if not (buses or branches):
@@ -171,13 +196,16 @@ class Reward:
                 if node < 0:
                     continue
                 bus, phase = case.network.nodes[node].rsplit(".", 1)
-                if phase not in {"1", "2", "3"} or (not branches and bus not in buses):
+                if (phase not in {"1", "2", "3"} or (not branches and bus not in buses)
+                        or terminal is not None and col // branch.conductors != terminal - 1):
                     continue
                 if branch.normal_amps[col // branch.conductors] is None:
                     raise ValueError("Selected branch has no current rating")
                 key = (row, phase)
                 group = groups.setdefault(key, len(groups))
                 selected.append((row, col, group))
+        if terminal is not None and not selected:
+            raise ValueError("branch_overload terminal selects no conductor")
         ids = torch.as_tensor(selected, dtype=torch.long, device=device).reshape(-1, 3)
         return (*ids.unbind(dim=-1), len(groups))
 
@@ -223,8 +251,12 @@ class Reward:
                 elif term in {"node_cost", "device_cost", "energy_cost"}:
                     active = {"node_cost": node_power[:, buses], "device_cost": selected_power[..., 0],
                               "energy_cost": p[:, None]}[term]
-                    aggregate = term == "node_cost" and parameters.get("aggregate")
-                    if aggregate:
+                    aggregate = term == "node_cost" and (parameters.get("aggregate") or "meter_row" in parameters)
+                    if term == "node_cost" and "meter_row" in parameters:  # import at one branch terminal
+                        flows = (terminal.power_kva[:, parameters["meter_row"]] if terminal is not None
+                                 else parameters["measure"](voltage).power_kva[:, 0])
+                        active = -flows[:, parameters["meter_columns"], 0].sum(dim=-1, keepdim=True)
+                    elif aggregate:
                         active = active.sum(dim=-1, keepdim=True)
                     source = parameters.get("price_source", "feeder")
                     if source == "feeder":

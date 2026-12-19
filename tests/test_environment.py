@@ -241,3 +241,54 @@ class EnvironmentParityTest(unittest.TestCase):
                                 - expected["rewards"]["controllers"]["local"]), 0.001)
             model.reset(options={"start_step": 1, "episode_steps": 1})
             self.assertEqual(rates(model)["device"]["bess"]["b1"]["current"]["buy_price_per_kwh"], 0.5)
+
+
+CASE_5BUS = ROOT / "data/switzerland/5bus/config.json"
+
+
+@unittest.skipUnless(CASE_5BUS.is_file(), "5-bus case of the parent repository required")
+class TerminalRewardTest(unittest.TestCase):
+    """node_cost settled at a transformer terminal and branch_overload limited to one terminal."""
+
+    def setUp(self):
+        self.case = load_case(CASE_5BUS)
+        self.t4 = next(i for i, element in enumerate(self.case.network.elements) if element.name.lower() == "transformer.t4")
+        conductors = self.case.network.elements[self.t4].conductors
+        self.lv = [conductors + j for j in range(3)]  # phase conductors of terminal 2 (LV side)
+
+    def run_steps(self, scope, full_info):
+        env = MicrogridEnv(self.case, num_envs=2, controllers=scope)
+        env.reset(start_step=[15988, 15989], episode_steps=2)
+        action = TensorAction(bess=torch.tensor([[[0.015, 0.006]], [[-0.015, -0.006]]], dtype=env.dtype))
+        return [env.step(action, full_info=full_info) + (env,) for _ in range(2)]
+
+    def test_meter_settles_the_terminal_import_and_matches_the_busbar_meter(self):
+        meter = {"meter": "Transformer.t4", "terminal": 2}
+        scope = {"meter": {"weights": {"node_cost": 1}, "parameters": {"node_cost": meter}},
+                 "bus": {"buses": ["bus_004_lv"], "weights": {"node_cost": 1}, "parameters": {"node_cost": {"aggregate": True}}}}
+        for full_info in (True, False):
+            for observation, _, _, _, info, env in self.run_steps(scope, full_info):
+                terms = info["rewards"]["terms"]
+                torch.testing.assert_close(terms["meter"]["node_cost"], terms["bus"]["node_cost"])
+                if full_info:
+                    power = -info["branches"].power_kva[:, self.t4, self.lv, 0].sum(dim=-1)
+                    rates = env.prices[observation.index - 1]
+                    cost = power * torch.where(power > 0, rates[:, 0], rates[:, 1]) * env.dt
+                    torch.testing.assert_close(terms["meter"]["node_cost"], -cost)
+
+    def test_overload_at_one_terminal_sums_its_phases(self):
+        scope = {"t4": {"branches": ["Transformer.t4"], "weights": {"branch_overload": 1},
+                        "parameters": {"branch_overload": {"terminal": 2}}}}
+        for _, _, _, _, info, _ in self.run_steps(scope, True):
+            loading = info["branches"].current_amps[:, self.t4, self.lv].norm(dim=-1) / self.case.network.elements[self.t4].normal_amps[1]
+            torch.testing.assert_close(info["rewards"]["terms"]["t4"]["branch_overload"], -(loading - 1).clamp_min(0).sum(dim=-1))
+
+    def test_invalid_meter_and_terminal_are_rejected(self):
+        for parameters in ({"node_cost": {"meter": "Transformer.none", "terminal": 2}},
+                           {"node_cost": {"meter": "Transformer.t4", "terminal": 3}},
+                           {"node_cost": {"meter": "Transformer.t4"}},
+                           {"branch_overload": {"terminal": 0}}):
+            term = next(iter(parameters))
+            scope = {"x": {"branches": ["Transformer.t4"], "weights": {term: 1}, "parameters": parameters}}
+            with self.subTest(parameters=parameters), self.assertRaises(ValueError):
+                MicrogridEnv(self.case, controllers=scope)
