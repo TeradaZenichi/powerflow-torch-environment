@@ -5,6 +5,9 @@ import math
 import torch
 
 
+METER_H = 1 / 60  # the pre-action EV reading is a one-minute average: a full car shows only its standby losses
+
+
 @dataclass(frozen=True)
 class Session:
     arrival_soc: torch.Tensor
@@ -67,6 +70,7 @@ class EVSE:
         allowed = torch.where(command >= 0, remaining > 0, self.v2g & (soc > self.min_soc))
         p = torch.where(allowed, command, 0).clamp(-self.discharge_max, self.p_max)
         p = p.clamp(-session.rated_kw, session.rated_kw)
+        p = torch.minimum(p, remaining / METER_H)
         q = torch.where(self.controlled, command_kvar, -p * self.tan_phi)
         p, q = self._limit(p, q, session.rated_kw)
         return torch.where(connected, p, 0), torch.where(connected, q, 0)

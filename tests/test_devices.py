@@ -82,3 +82,18 @@ class DeviceParityTest(unittest.TestCase):
         self.assertAlmostEqual(soc[0, 0].item(), carry.sessions[0].soc, places=12)
         self.assertAlmostEqual(remaining[0, 0].item(), carry.sessions[0].remaining_kwh, places=12)
         self.assertAlmostEqual(charged[0, 0].item(), carry.energy_before_episode_kwh, places=12)
+
+    def test_evse_reading_of_a_full_car_is_its_standby_power(self):
+        config = EVSEConfig("a", "bus", 7, "asap", power_factor=0.92)
+        session = EVSessionConfig(1, utc_timestamp("2023-01-01 00:00Z"), utc_timestamp("2023-01-01 02:00Z"),
+                                  0.5, 0.8, 60, 0.93, 18, 7)
+        params = Session(*[self.tensor([[value]]) for value in (0.5, 0.8, 60, 0.93, 18, 7)])
+        model, ref = EVSE([asdict(config)], device="cpu", dtype=torch.float64), RefEVSE(config, [session])
+        zero, connected = self.tensor([[0]]), torch.tensor([[True]])
+        for remaining, expected in ((0, 0), (0.002, 0.12), (0.5, 7), (18, 7)):
+            ref.sessions[0].remaining_kwh = remaining
+            p, q = model.preview(params, params.arrival_soc, self.tensor([[remaining]]), zero, zero, connected)
+            self.assertAlmostEqual(p.item(), expected, places=12)
+            reference = ref.preview_setpoint(utc_timestamp("2023-01-01 01:00Z"))
+            self.assertAlmostEqual(p.item(), reference[0], places=12)
+            self.assertAlmostEqual(q.item(), reference[1], places=12)
